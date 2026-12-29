@@ -1,0 +1,95 @@
+# Build xSTUDIO (tag choisi) pour Windows et publie l'installeur et la version portable en artifacts.
+name: Build xSTUDIO Windows (artifact)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag ou branche xSTUDIO a builder"
+        required: true
+        default: "v1.4.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      REF: ${{ inputs.ref }}
+      VCPKG_DEFAULT_BINARY_CACHE: D:\vcpkg-cache
+      VCPKG_DOWNLOADS: D:\vcpkg-downloads
+    steps:
+      # Chemin court et disque le plus libre : vcpkg cree des chemins tres longs et prend beaucoup de place
+      - name: Prepare
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE, $env:VCPKG_DOWNLOADS | Out-Null
+          $drive = (Get-PSDrive -Name C, D | Sort-Object Free -Descending | Select-Object -First 1).Name
+          $src = "${drive}:\x\xstudio"
+          New-Item -ItemType Directory -Force "${drive}:\x" | Out-Null
+          "SRC=$src" >> $env:GITHUB_ENV
+          "VCPKG_DIR=${drive}:\x\vcpkg" >> $env:GITHUB_ENV
+          git config --global core.longpaths true
+          git clone --branch $env:REF https://github.com/AcademySoftwareFoundation/xstudio.git $src
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          git -C $src log -1 --oneline
+
+      # Les dependances deja compilees sont reprises d'un run a l'autre
+      - name: Restore vcpkg cache
+        uses: actions/cache/restore@v4
+        with:
+          path: D:\vcpkg-cache
+          key: vcpkg-${{ inputs.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: vcpkg-
+
+      # Script officiel : Qt 6.5.3, vcpkg, configuration, compilation, installeur NSIS
+      - name: Build + installer
+        shell: pwsh
+        timeout-minutes: 325
+        run: |
+          & "$env:SRC\scripts\build_windows.ps1" -Target package
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Get-ChildItem "$env:SRC\build\xSTUDIO-*-win64.exe")) { throw "Installeur absent" }
+
+      - name: Save vcpkg cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: D:\vcpkg-cache
+          key: vcpkg-${{ inputs.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: xSTUDIO-${{ inputs.ref }}-windows-installer
+          path: ${{ env.SRC }}\build\xSTUDIO-*-win64.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Build portable
+        shell: pwsh
+        run: |
+          & "$env:SRC\scripts\build_windows.ps1" -Target portable -SkipQt -SkipVcpkg -SkipConfigure
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Upload portable
+        uses: actions/upload-artifact@v4
+        with:
+          name: xSTUDIO-${{ inputs.ref }}-windows-portable
+          path: ${{ env.SRC }}\build\xSTUDIO-*-portable.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: |
+            ${{ env.SRC }}\build_logs
+            ${{ env.SRC }}\build\vcpkg-manifest-install.log
+            ${{ env.VCPKG_DIR }}\buildtrees\*\*.log
+          retention-days: 7
